@@ -1,5 +1,12 @@
 //! Local UI for already-executed native returns. Never an execution request.
+//! The main viewport shows one `Ran` row per call; returned tool text and
+//! observation metadata are rendered for the transcript overlay and raw mode only.
 use super::*;
+use crate::line_truncation::line_width;
+use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
+use crate::style::StatusTone;
+use crate::style::status_style;
+use crate::width::display_width;
 use codex_app_server_protocol::BridgeToolActivityNotification;
 use codex_app_server_protocol::BridgeToolActivityStatus;
 use codex_protocol::protocol::NativeToolObservation;
@@ -254,6 +261,7 @@ impl std::fmt::Debug for BridgeNativeCell {
 }
 
 impl BridgeNativeCell {
+    /// Full literal detail: transcript overlay (`Ctrl+T`) and raw output mode only.
     fn lines(&self) -> Vec<Line<'static>> {
         let Some(value) = &self.value else {
             return vec![Line::from(
@@ -320,11 +328,61 @@ impl BridgeNativeCell {
         }
         lines
     }
+
+    /// Main viewport: one `Ran` row in the stock exec shape. Returned tool text
+    /// and observation metadata never scroll the main transcript.
+    fn summary_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let Some(value) = &self.value else {
+            return vec![Line::from(
+                "External native observation: UNQUALIFIED (stream loss, duplicate or limit)"
+                    .yellow(),
+            )];
+        };
+        let terminal = value.terminal && !self.invalid.load(Ordering::Acquire);
+        let failed_exit = value.exit.filter(|code| *code != 0);
+        let attention = status_style(StatusTone::Attention);
+        let outcome: Span<'static> = if terminal {
+            "".into()
+        } else if let Some(code) = failed_exit {
+            format!(" (exit {code})").red()
+        } else {
+            Span::styled(" (unqualified)", attention)
+        };
+        let bullet = if terminal {
+            "•".green().bold()
+        } else if failed_exit.is_some() {
+            "•".red().bold()
+        } else {
+            Span::styled("•", attention)
+        };
+        let mut line = Line::from(vec![bullet, " ".into(), "Ran".bold()]);
+        // The command yields its columns first, so the outcome stays visible when narrow.
+        let reserved = line_width(&line) + display_width(outcome.content.as_ref());
+        let command = truncate_line_with_ellipsis_if_overflow(
+            Line::from(value.command.clone()),
+            usize::from(width).saturating_sub(reserved + 1),
+        );
+        if !command.spans.is_empty() {
+            line.spans.push(" ".into());
+            line.spans.extend(command.spans);
+        }
+        if !outcome.content.is_empty() {
+            line.spans.push(outcome);
+        }
+        vec![line]
+    }
 }
 
 impl HistoryCell for BridgeNativeCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
-        if width == 0 { Vec::new() } else { self.lines() }
+        if width == 0 {
+            Vec::new()
+        } else {
+            self.summary_lines(width)
+        }
+    }
+    fn transcript_lines(&self, _width: u16) -> Vec<Line<'static>> {
+        self.lines()
     }
     fn raw_lines(&self) -> Vec<Line<'static>> {
         self.lines()

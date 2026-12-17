@@ -36,8 +36,8 @@ fn notification(result: NativeToolResult) -> BridgeToolActivityNotification {
     }
 }
 
-fn text(cell: &BridgeNativeCell) -> String {
-    cell.raw_lines()
+fn join(lines: Vec<Line<'static>>) -> String {
+    lines
         .into_iter()
         .map(|line| {
             line.spans
@@ -47,6 +47,11 @@ fn text(cell: &BridgeNativeCell) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Full detail: transcript overlay (`Ctrl+T`) and raw output mode.
+fn text(cell: &BridgeNativeCell) -> String {
+    join(cell.raw_lines())
 }
 
 #[test]
@@ -62,9 +67,131 @@ fn matched_native_return_renders_literal_command_and_return_not_preview_or_stdou
     assert!(rendered.contains("    | AC10_WORK_V2 actual-return"));
     assert!(rendered.contains("not reconstructed stdout"));
     assert!(!rendered.contains("PREVIEW_NOT_RETURNED_TEXT"));
-    assert_eq!(cell.transcript_lines(40), cell.display_lines(40));
+    assert_eq!(join(cell.transcript_lines(40)), rendered);
     assert!(cell.display_lines(0).is_empty());
-    assert!(cell.desired_height(20) > cell.desired_height(120));
+    assert_eq!(cell.desired_height(20), 1);
+    assert_eq!(cell.desired_height(120), 1);
+}
+
+#[test]
+fn main_viewport_shows_one_ran_row_without_returned_text_or_metadata() {
+    let mut history = BridgeNativeHistory::default();
+    let cell = history
+        .observe(Some("thread"), Some("turn"), &notification(result()))
+        .unwrap();
+    let summary = join(cell.display_lines(80));
+    assert_eq!(summary, "• Ran python3 .local/h7_0123456789ab_01.py");
+    assert_eq!(cell.display_lines(80).len(), 1);
+    assert!(!summary.contains("AC10_WORK_V2"));
+    assert!(!summary.contains("Thread:"));
+    assert!(!summary.contains("Status:"));
+    assert!(!summary.contains("Serialized bytes"));
+    assert!(!summary.contains("PREVIEW_NOT_RETURNED_TEXT"));
+    assert_eq!(
+        cell.display_lines(80)[0].spans[0].style.fg,
+        Some(ratatui::style::Color::Green)
+    );
+
+    // A fault that unqualifies retained cells changes the retained summary row too.
+    history.fault().unwrap();
+    assert_eq!(
+        join(cell.display_lines(80)),
+        "• Ran python3 .local/h7_0123456789ab_01.py (unqualified)"
+    );
+
+    // The stream-loss warning keeps its single row in the main viewport.
+    let mut lost = BridgeNativeHistory::default();
+    lost.observe(Some("thread"), Some("turn"), &notification(result()))
+        .unwrap();
+    let mut fault = notification(result());
+    fault.native_result = Some(NativeToolObservation::Invalidated {
+        reason: "native_stream_unqualified".to_owned(),
+    });
+    let warning = lost.observe(Some("thread"), Some("turn"), &fault).unwrap();
+    assert!(warning.value.is_none());
+    assert_eq!(join(warning.display_lines(80)), text(&warning));
+    assert_eq!(join(warning.transcript_lines(80)), text(&warning));
+}
+
+#[test]
+fn main_viewport_summary_marks_failed_exit_and_other_unqualified_returns() {
+    for (case, expected) in [
+        (3, "• Ran python3 .local/h7_0123456789ab_01.py (exit 1)"),
+        (
+            4,
+            "• Ran python3 .local/h7_0123456789ab_01.py (unqualified)",
+        ),
+        (
+            7,
+            "• Ran python3 .local/h7_0123456789ab_01.py (unqualified)",
+        ),
+        (
+            9,
+            "• Ran python3 .local/h7_0123456789ab_01.py (unqualified)",
+        ),
+    ] {
+        let mut value = result();
+        match case {
+            3 => value.exit_code = Some(1),
+            4 => value.status = Some("backgrounded".to_owned()),
+            7 => value.timed_out = Some(true),
+            9 => value.local_truncated = true,
+            _ => unreachable!(),
+        }
+        let cell = BridgeNativeHistory::default()
+            .observe(Some("thread"), Some("turn"), &notification(value))
+            .unwrap();
+        let summary = join(cell.display_lines(80));
+        assert_eq!(summary, expected, "case {case}");
+        assert_eq!(cell.display_lines(80).len(), 1, "case {case}");
+        assert!(text(&cell).contains("UNQUALIFIED return"), "case {case}");
+    }
+    let mut failed = result();
+    failed.exit_code = Some(1);
+    let cell = BridgeNativeHistory::default()
+        .observe(Some("thread"), Some("turn"), &notification(failed))
+        .unwrap();
+    assert_eq!(
+        cell.display_lines(80)[0].spans[0].style.fg,
+        Some(ratatui::style::Color::Red)
+    );
+    assert_eq!(
+        cell.display_lines(80)[0]
+            .spans
+            .last()
+            .map(|span| span.content.to_string()),
+        Some(" (exit 1)".to_owned())
+    );
+}
+
+#[test]
+fn main_viewport_summary_fits_one_row_and_keeps_the_outcome_visible() {
+    let mut value = result();
+    value.command = "abcdefghijklmnop".to_owned();
+    let cell = BridgeNativeHistory::default()
+        .observe(Some("thread"), Some("turn"), &notification(value.clone()))
+        .unwrap();
+    assert_eq!(join(cell.display_lines(16)), "• Ran abcdefghi…");
+    assert_eq!(cell.desired_height(16), 1);
+    assert_eq!(join(cell.display_lines(22)), "• Ran abcdefghijklmnop");
+    assert!(!join(cell.display_lines(16)).contains("AC10_WORK_V2"));
+
+    let mut failed = value;
+    failed.exit_code = Some(1);
+    let cell = BridgeNativeHistory::default()
+        .observe(Some("thread"), Some("turn"), &notification(failed))
+        .unwrap();
+    assert_eq!(join(cell.display_lines(16)), "• Ran … (exit 1)");
+    assert_eq!(cell.desired_height(16), 1);
+
+    let mut wide = result();
+    wide.command = "printf 中文".to_owned();
+    let cell = BridgeNativeHistory::default()
+        .observe(Some("thread"), Some("turn"), &notification(wide))
+        .unwrap();
+    assert_eq!(join(cell.display_lines(14)), "• Ran printf …");
+    assert_eq!(join(cell.display_lines(17)), "• Ran printf 中文");
+    assert_eq!(cell.desired_height(14), 1);
 }
 
 #[test]
@@ -427,6 +554,7 @@ External native Bash: matched terminal return
   Native returned text (not reconstructed stdout):
     | AC10_WORK_V2 actual-return
 ");
+    insta::assert_snapshot!(&join(cell.display_lines(80)), @"• Ran python3 .local/h7_0123456789ab_01.py");
     let warning = history.fault().unwrap();
     insta::assert_snapshot!(&text(&cell), @r"
 External native Bash: UNQUALIFIED return
@@ -440,16 +568,22 @@ External native Bash: UNQUALIFIED return
   Native returned text (not reconstructed stdout):
     | AC10_WORK_V2 actual-return
 ");
+    insta::assert_snapshot!(&join(cell.display_lines(80)), @"• Ran python3 .local/h7_0123456789ab_01.py (unqualified)");
     insta::assert_snapshot!(&text(&warning), @"External native observation: UNQUALIFIED (stream loss, duplicate or limit)");
+    insta::assert_snapshot!(&join(warning.display_lines(80)), @"External native observation: UNQUALIFIED (stream loss, duplicate or limit)");
     // Real cell-derived command and returned body, not assistant/display preview.
     let mut value = result();
+    let content = "body body body\nStatus: body only";
     value.command = "abcdefghijklmnop".to_owned();
-    value.content = "body body body\nStatus: body only".to_owned();
+    value.content = content.to_owned();
+    value.native_original_bytes = Some(content.len() as u64);
+    value.native_returned_bytes = value.native_original_bytes;
     let mut narrow_history = BridgeNativeHistory::default();
     let narrow = narrow_history
         .observe(Some("thread"), Some("turn"), &notification(value))
         .unwrap();
-    let rendered = narrow.display_lines(16);
+    // The transcript overlay still carries the command and the returned body.
+    let rendered = narrow.transcript_lines(16);
     let lines = std::iter::once(rendered[4].clone())
         .chain(rendered[9..].iter().cloned())
         .collect::<Vec<_>>();
@@ -479,6 +613,9 @@ External native Bash: UNQUALIFIED return
     
     
     ");
+    // The main viewport shows only a summary row, fitted to one row per width.
+    insta::assert_snapshot!(&join(narrow.display_lines(16)), @"• Ran abcdefghi…");
+    insta::assert_snapshot!(&join(narrow.display_lines(80)), @"• Ran abcdefghijklmnop");
 }
 
 #[test]
